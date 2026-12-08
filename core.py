@@ -1,7 +1,46 @@
-"""MiniVM optimizer + evaluator.
+"""MiniVM optimizer + evaluator. Standard library only, so ./optimize and ./evaluate
+run anywhere with python3.
 
-    python3 core.py optimize PROGRAM.mini SCHEMA.json   (used by ./optimize)
-    python3 core.py evaluate OPTIMIZER                  (used by ./evaluate)
+    python3 core.py optimize PROGRAM.mini SCHEMA.json   (what ./optimize runs)
+    python3 core.py evaluate OPTIMIZER                  (what ./evaluate runs)
+
+The file has four sections:
+
+1. IR: turns program text into a list of Instr and back.
+   parse(text)      -> list[Instr]   comments kept, blank lines dropped, opcode upper-cased
+   to_text(prog)    -> str           prints a program bin/minivm accepts
+   _split_unquoted  helper: splits on ';' or ',' but not inside 'string' literals
+
+2. Passes: the optimizer. A pass is a pure function (prog, schema) -> prog;
+   PIPELINE lists them in order. optimize() runs the pipeline repeatedly until
+   nothing changes, stopping early at a 0.8s budget (the hard limit is 1s).
+   Only dead_code_elim for now; new rewrites go here.
+
+3. VM + compare: running programs and judging results.
+   run(program, data)     runs bin/minivm (or $MINIVM); result dict, or None on error
+   equivalent(a, b, ord)  the task's "same results" rule: original errored -> True;
+                          else same ncols and rows, order ignored unless ord,
+                          numbers within 1e-6 relative (_cell_eq, _num)
+   is_ordered(program)    whether order matters: the program uses SORT or TOPK
+   datasets()             table sets to test on (only the sample one for now)
+
+4. Commands: cmd_optimize (falls back to the input program on any exception, so
+   it never prints a broken program) and cmd_evaluate (runs the optimizer on each
+   program, runs both versions on each data set, and reports DEFECT lines).
+
+Instr (dataclass): one instruction, i.e. one line of a program.
+    op       opcode, upper-cased: "LOAD", "GT", "HJOIN", ...
+    args     operands as raw text, in order, e.g. ["m", "a", "100.00"]. Can be
+             registers, literals ('x', 12.5, #2024-01-31#, NULL), table.column,
+             or sort keys ("amt DESC NL")
+    comment  text after ';' on that line, kept so the output stays readable
+    defs     (property) registers written: the first N_DEFS[op] args (2 for
+             HJOIN/NLJOIN, 0 for OUT, 1 otherwise)
+    uses     (property) registers read: the remaining args that are identifiers,
+             not keywords, literals, table.column or integer operands. A sort
+             key contributes its register.
+    str(i)   prints the instruction back as a program line
+defs and uses are what dataflow passes (liveness, CSE, ...) are built on.
 """
 from __future__ import annotations
 

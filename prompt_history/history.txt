@@ -11,3 +11,12 @@
 - Having shell wrappers is fine. 
 - Output here a short text describing what is what and how to run.
 8) 
+
+1. Explain what you wrote in dev.py, what is roundtrip=ok, what is 'same'. Edit the file to rename it into 'main.py', because that is what we will be running mostly and aggregate results in a dataframe that is printed at the end of the script.
+
+Write a comment block in this file explaining what it does. 
+
+2. For core.py write a comment block in the file explaining what it does. Explain what the data class does, the attributes and functions. 
+
+9) Generate a new repo README file that would be shown in git. Describe the structure briefly and simply, give instructions on how to run this and what the dependencies are (for example having access to the 'bins' folder which is not pushed) and do mention that the current result is 13.2% optimized.
+10) 
