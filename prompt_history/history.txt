@@ -26,3 +26,6 @@ Write a comment block in this file explaining what it does.
 -- First result reported, documented anything below serves to improve the first naive solution
 11) Implement a new function now that is added as another step in our optimizer: Filters should go first if they do not affect the execution  to reduce the data we operate on, if possible combine filters together to reduce amounts of GATHER. It is not supposed to work in isolation, but first the dead code is to be removed, then the aforementioned filter logic applied in a chain. 
 12) 
+- What is the nature of Text and how could it be not-computed on all rows ? Can we carry over it to do it in one pass towards the end or would that ruin the result? If there is a safe idea to deal with text, implement that rule too.
+-Implement another step in the optimization that filters before joins
+-Update the readme to include descriptions of the implemented functions, report new metric

@@ -3,10 +3,10 @@
 An optimizer that rewrites MiniVM programs so they return the same results in
 fewer cycles, and an evaluator that checks whether an optimizer is correct.
 
-**Current result:** 20.4% fewer cycles across the 8 example programs
-(60,363 → 48,039), all with identical results. The optimizer runs, in order:
-dead-code removal → unique register names → merging `GATHER` chains → filtering
-before `SORT` → dead-code removal again.
+**Current result:** 35.0% fewer cycles across the 8 example programs
+(60,363 → 39,254), all with identical results. It was also checked on 60 random
+variants of the sample data (rows removed, NULLs added): 660 runs, no differences.
+See [Optimizer passes](#optimizer-passes).
 
 ## Structure
 
@@ -66,12 +66,51 @@ python3 report.py            # or: python3 report.py q0001 --top 15
 
 It exits non-zero if any check fails.
 
+## Optimizer passes
+
+Each pass is a function `(program, schema) -> program` in `core.py`, listed in
+`PIPELINE`. `optimize()` runs the whole chain repeatedly until the program stops
+changing, or for at most 0.8 s (the limit is 1 s). On any internal error
+`./optimize` prints the original program unchanged, which is always correct.
+
+| # | Pass | What it does | Why it's safe |
+|---|---|---|---|
+| 1 | `dead_code_elim` | Removes instructions whose results never reach `OUT`. Runs first, so later passes only see live code, and last, to drop what they leave unused. | Removed code can't affect the output. If it would have errored, the original program fails anyway, and then any output is allowed. |
+| 2 | `ssa_rename` | Gives every write its own register name (programs reuse names, e.g. `GATHER x, x, i`). | Only names change. It lets later passes move instructions without picking up the wrong version of a register. |
+| 3 | `common_subexpr` | Computes identical instructions once, e.g. a column loaded twice or the same `RTRIM`/`UPPER` written twice. | With unique names, the same opcode and operands give the same values. |
+| 4 | `compose_gathers` | Combines filters: instead of copying every column after each filter, sort or join, builds the combined row positions once and copies each column once. | `GATHER(GATHER(x, j), i)` equals `GATHER(x, GATHER(j, i))`. Only done when it saves cycles. |
+| 5 | `filter_before_sort` | Moves a filter ahead of a `SORT`, so only the passing rows are sorted. | `SORT` is stable, so sorting the passing rows gives the same order as sorting all and then filtering. The condition runs on exactly the same rows. |
+| 6 | `filter_before_join` | Moves a filter on one side of a join ahead of the join. | The join keeps pairs in left-then-right order, so the same pairs come out in the same order. The condition now also runs on rows without a match, so it's only moved if every instruction in it provably can't fail (types from the schema; no arithmetic). It's also only moved when the stats say it removes rows. |
+| 7 | `compute_after_filter` | Moves row-by-row work (text, dates, arithmetic) after the filters, so it runs only on rows that reach the output. For example, a label built with `NVL`/`CAT`/`LEFT` for 86 rows is now built for the 4 output rows. | Each row's result depends only on that row, so computing then copying equals copying then computing. It runs on fewer rows, so it can't add errors. Only done when the row estimates say it's cheaper. |
+
+Cycles per example (`main.py`):
+
+| Program | Before | After | Saved |
+|---|---|---|---|
+| q0001 | 13,766 | 5,003 | 63.7% |
+| q0002 | 3,617 | 3,496 | 3.3% |
+| q0003 | 8,562 | 7,842 | 8.4% |
+| q0004 | 18,442 | 10,504 | 43.0% |
+| q0005 | 5,518 | 4,363 | 20.9% |
+| q0006 | 6,338 | 6,134 | 3.2% |
+| q0007 | 2,596 | 663 | 74.5% |
+| q0008 | 1,524 | 1,249 | 18.0% |
+| **Total** | **60,363** | **39,254** | **35.0%** |
+
+How the total got there: dead-code removal alone gave 13.2%. Adding
+`compose_gathers` and `filter_before_sort` gave 20.4%, and
+`compute_after_filter` gave 35.0%. `filter_before_join` doesn't fire on these
+examples. Their filters either sit before the joins already, use both sides of
+a join, or keep every row. It was tested on hand-written programs where it
+moves a filter on the left and right sides, and where it must not move one
+that divides.
+
 ## Profiling findings
 
 `report.py` measures each instruction's cost by running the program cut off
 after that instruction and taking the difference in cycles from the previous
 cut. The per-instruction costs add up exactly to each program's reported total,
-so the breakdown is accurate. The numbers are for `examples/data.json`.
+so the breakdown is accurate. The numbers are for `examples/data.json`. Example from an earlier run: 
 
 ![Where the cycles go across all example programs](images/profiling.png)
 
@@ -103,8 +142,8 @@ What this shows:
    from the old loader") and `q0006` #7. If a schema constraint guarantees the
    condition, the filter and its copies can go. That needs a proof from the
    constraints, not just the sample data.
-5. **Dead code is already removed:** that is the 13.2% saved so far.
+5. **Dead code removal alone saved 13.2%;** the passes above built on that.
 
-## Next steps
+## Final words
 
-- Would be always good to have more test data to cover potentially more cases, but in the abscence of it I intend to see what more can be optimized.
+- Would be always good to have more test data to cover potentially more cases to test robustness of this solution and also potentially discovred more relationships that could be optimized. In the abscence of it and having optimized by 35% I will call it a day.

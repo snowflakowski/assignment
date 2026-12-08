@@ -14,8 +14,11 @@ The file has four sections:
 2. Passes: the optimizer. A pass is a pure function (prog, schema) -> prog;
    PIPELINE lists them in order. optimize() runs the pipeline repeatedly until
    nothing changes, stopping early at a 0.8s budget (the hard limit is 1s).
-   Current chain: dead_code_elim -> ssa_rename -> compose_gathers ->
-   filter_before_sort -> dead_code_elim. New rewrites go here.
+   Current chain: dead_code_elim -> ssa_rename -> common_subexpr -> compose_gathers
+   -> filter_before_sort -> filter_before_join -> compute_after_filter ->
+   dead_code_elim. Helpers: _row_info (provable row counts), _safe_types (which
+   instructions can't error), _estimate_rows / _selectivity (cost decisions from
+   the schema stats). New rewrites go here.
 
 3. VM + compare: running programs and judging results.
    run(program, data)     runs bin/minivm (or $MINIVM); result dict, or None on error
@@ -266,6 +269,201 @@ def compose_gathers(prog: list[Instr], schema: dict) -> list[Instr]:
     return rewrite(counts)[0]
 
 
+def _row_info(prog: list[Instr]) -> tuple[dict[str, str], dict[str, str]]:
+    """Static row-count facts, used to prove that rewrites line up rows correctly.
+
+    rows[r]  a class name: two registers with the same class provably have the same
+             number of rows (e.g. two LOADs of one table, or a column and its
+             row-by-row result). Different classes prove nothing.
+    into[r]  for position columns: the class of the rows they point into. A position
+             column made by IDX/SORT/TOPK/joins/IOTA is always in range for any
+             column of that class.
+    """
+    rows: dict[str, str] = {}
+    into: dict[str, str] = {}
+    n = 0
+    for ins in prog:
+        op, a = ins.op, ins.args
+        c = pos = None
+        if op == "LOAD" and len(a) == 2 and "." in a[1]:
+            c = "table:" + a[1].split(".")[0].lower()
+        elif op == "GATHER" and len(a) == 3:
+            c, pos = rows.get(a[2]), into.get(a[1])
+        elif op == "IDX" and len(a) == 2:
+            pos = rows.get(a[1])
+        elif op == "SORT" and len(a) >= 2:
+            c = pos = rows.get(a[1].split()[0])
+        elif op == "TOPK" and len(a) >= 3:
+            pos = rows.get(a[2].split()[0])
+        elif op == "IOTA" and len(a) == 2:
+            c = pos = rows.get(a[1])
+        elif op == "SLICE" and len(a) == 3:
+            pos = into.get(a[1])
+        elif op == "FILL" and len(a) == 3:
+            c = rows.get(a[2])
+        elif op in ("GROUP", "GALL", "GID") and len(a) >= 2:
+            c = rows.get(a[1].split()[0])
+        elif op in ELEMENTWISE:
+            regs = [x for x in a[1:] if _is_reg(x)]
+            c = rows.get(regs[0]) if regs else None
+        if c is None:
+            n += 1
+            c = f"#{n}"
+        for d in ins.defs:
+            rows[d] = c
+        if op in ("HJOIN", "NLJOIN") and len(a) >= 4:
+            li, ri, lk, rk = a[:4]
+            into[li] = rows.get(lk, "?")
+            into[ri] = rows.get(rk, "?")  # if li == ri, it holds positions into rk
+        elif pos is not None:
+            into[a[0]] = pos
+    return rows, into
+
+
+NUMERIC = {"INT", "NUM"}
+COMPARISONS = {"EQ", "NE", "LT", "LE", "GT", "GE", "IS"}
+
+
+def _literal_type(a: str) -> str | None:
+    u = a.upper()
+    if u == "NULL":
+        return "NULL"
+    if u in ("TRUE", "FALSE"):
+        return "BOOL"
+    if a.startswith("'"):
+        return "STR"
+    if a.startswith("#"):
+        return "DATE"
+    if re.fullmatch(r"-?\d+", a):
+        return "INT"
+    if re.fullmatch(r"-?\d*\.\d+|-?\d+\.\d*", a):
+        return "NUM"
+    return None
+
+
+def _safe_types(prog: list[Instr], schema: dict) -> dict[str, str | None]:
+    """Type of each register, but only where the instruction provably can't error.
+
+    Uses the column types from the schema and the literal syntax. A register maps to
+    None when its instruction could fail on some row: arithmetic (overflow, division
+    by zero), DATEADD (out of range), CAT (very long strings), comparisons of types
+    that don't mix, or anything not listed below. Used where a rewrite would evaluate
+    a condition on rows the original program never evaluated it on.
+    """
+    cols = {(t.lower(), c["name"].lower()): c["type"]
+            for t, v in schema.items() for c in v.get("columns", [])}
+    ty: dict[str, str | None] = {}
+
+    def t(x: str) -> str | None:
+        return ty.get(x.split()[0]) if _is_reg(x) else _literal_type(x)
+
+    for ins in prog:
+        op, a = ins.op, ins.args
+        ops = [t(x) for x in a[1:]]
+        r = None
+        if op == "LOAD" and len(a) == 2 and "." in a[1]:
+            tab, col = a[1].split(".", 1)
+            r = cols.get((tab.lower(), col.lower()))
+        elif op == "GATHER" and len(a) == 3:
+            r = ty.get(a[1])
+        elif op in COMPARISONS and len(ops) == 2:
+            x, y = ops
+            if x and y and ("NULL" in (x, y) or (x in NUMERIC and y in NUMERIC)
+                            or (x == y and x in ("STR", "DATE", "BOOL"))):
+                r = "BOOL"
+        elif op in ("AND", "OR") and len(ops) == 2 and all(x in ("BOOL", "NULL") for x in ops):
+            r = "BOOL"
+        elif op == "NOT" and len(ops) == 1 and ops[0] in ("BOOL", "NULL"):
+            r = "BOOL"
+        elif op == "ISNULL" and len(ops) == 1 and ops[0]:
+            r = "BOOL"
+        elif op in ("YEAR", "MONTH", "DAY", "DOW") and len(ops) == 1 and ops[0] in ("DATE", "NULL"):
+            r = "INT"
+        elif op in ("UPPER", "RTRIM", "TRIM", "NULLIFE") and len(ops) == 1 and ops[0] in ("STR", "NULL"):
+            r = "STR"
+        elif op == "LEN" and len(ops) == 1 and ops[0] in ("STR", "NULL"):
+            r = "INT"
+        elif op in ("LEFT", "SUBSTR") and ops and ops[0] in ("STR", "NULL"):
+            r = "STR"
+        elif op == "NVL" and len(ops) == 2 and ops[0] and ops[1]:
+            x, y = ops
+            if x == y or "NULL" in (x, y):
+                r = y if x == "NULL" else x
+        for d in ins.defs:
+            ty[d] = r
+    return ty
+
+
+def _condition_on_base(m: str, positions: str, base: str, defs: dict, rows: dict, into: dict,
+                       fresh, new: list[Instr], safe: dict | None = None) -> str | None:
+    """Rebuild filter condition m, defined on rows picked by `positions`, on the base rows.
+
+    The leaves of m must be copies of base-row columns through `positions`, either
+    'GATHER x, positions' with x a base column, or 'GATHER x, k' with
+    'k = GATHER j, positions' (as compose_gathers leaves them), rebuilt as
+    'GATHER x, j' when j points into x's rows. Everything in between must be
+    row-by-row (and, if `safe` is given, proven unable to error). Appends the new
+    instructions to `new` and returns the condition's register, or None if m
+    doesn't have that shape.
+    """
+    memo: dict[str, str | None] = {}
+
+    def go(reg: str) -> str | None:
+        if reg in memo:
+            return memo[reg]
+        d = defs.get(reg)
+        res = None
+        if d is None or (safe is not None and safe.get(reg) is None):
+            res = None
+        elif d.op == "GATHER" and len(d.args) == 3:
+            x, i = d.args[1], d.args[2]
+            di = defs.get(i)
+            if i == positions and rows.get(x) == base:
+                res = x
+            elif (di is not None and di.op == "GATHER" and len(di.args) == 3
+                  and di.args[2] == positions and rows.get(di.args[1]) == base
+                  and into.get(di.args[1]) == rows.get(x)):
+                res = next(fresh)
+                new.append(Instr("GATHER", [res, x, di.args[1]]))
+        elif d.op in ELEMENTWISE:
+            args = []
+            for a in d.args[1:]:
+                if _is_reg(a):
+                    r = go(a)
+                    if r is None:
+                        break
+                    args.append(r)
+                else:
+                    args.append(a)
+            else:
+                res = next(fresh)
+                new.append(Instr(d.op, [res] + args))
+        memo[reg] = res
+        return res
+
+    return go(m)
+
+
+def _apply(prog: list[Instr], at: int, new: list[Instr], replace: dict[int, Instr | None],
+           rename: dict[str, str]) -> list[Instr]:
+    """Insert `new` before prog[at], swap/drop instructions in `replace` (by id), and
+    rename uses per `rename` from there on."""
+    out = []
+    for k, old in enumerate(prog):
+        if k == at:
+            out.extend(new)
+        if id(old) in replace:
+            if replace[id(old)] is not None:
+                out.append(replace[id(old)])
+            continue
+        nd = N_DEFS.get(old.op, 1)
+        if rename and k >= at:
+            old = Instr(old.op, old.args[:nd] + [_rename_use(a, rename) for a in old.args[nd:]],
+                        old.comment)
+        out.append(old)
+    return out
+
+
 def filter_before_sort(prog: list[Instr], schema: dict) -> list[Instr]:
     """Filter rows before a SORT instead of after it, so the SORT works on fewer rows.
 
@@ -285,14 +483,16 @@ def filter_before_sort(prog: list[Instr], schema: dict) -> list[Instr]:
     Same result: SORT is stable, so sorting the passing rows gives them in the same
     order as sorting everything and then filtering. Same errors: SORT returns a
     permutation, so the condition is computed on exactly the same rows, just in
-    another order. Only SORT qualifies; TOPK drops rows, so its filter can't move.
-    Rewrites one filter per call; optimize() repeats passes until nothing changes.
+    another order. Each c must provably have as many rows as the sort keys (_row_info);
+    otherwise the condition would run on different rows. TOPK drops rows, so its
+    filters don't move. One filter per call; optimize() repeats until nothing changes.
     """
     defs = {d: ins for ins in prog for d in ins.defs}
+    rows, into = _row_info(prog)
     for at, ins in enumerate(prog):
-        if ins.op != "IDX" or not ins.uses:
+        if ins.op != "IDX" or len(ins.args) != 2:
             continue
-        w, m = ins.args[0], ins.args[1]
+        w, m = ins.args
         consumers = [c for c in prog if c.op == "GATHER" and len(c.args) == 3 and c.args[2] == w
                      and c.args[1] in defs and defs[c.args[1]].op == "SORT"]
         if not consumers:
@@ -300,39 +500,10 @@ def filter_before_sort(prog: list[Instr], schema: dict) -> list[Instr]:
         p = consumers[0].args[1]
         consumers = [c for c in consumers if c.args[1] == p]
         sort_ins = defs[p]
-
         fresh = _fresh_names(prog)
         new: list[Instr] = []
-        memo: dict[str, str] = {}
-
-        def unsorted(reg: str) -> str | None:
-            """Name of reg computed on unsorted rows, adding instructions to `new`."""
-            if reg in memo:
-                return memo[reg]
-            d = defs.get(reg)
-            if d is None:
-                return None
-            if d.op == "GATHER" and len(d.args) == 3 and d.args[2] == p:
-                memo[reg] = d.args[1]
-                return d.args[1]
-            if d.op not in ELEMENTWISE:
-                return None
-            args = []
-            for a in d.args[1:]:
-                if _is_reg(a):
-                    r = unsorted(a)
-                    if r is None:
-                        return None
-                    args.append(r)
-                else:
-                    args.append(a)
-            name = next(fresh)
-            new.append(Instr(d.op, [name] + args))
-            memo[reg] = name
-            return name
-
-        m0 = unsorted(m)
-        if m0 is None or m0 == m:  # condition doesn't depend on the sorted rows
+        m0 = _condition_on_base(m, p, rows.get(p), defs, rows, into, fresh, new)
+        if m0 is None or m0 == m:
             continue
         w0, p0 = next(fresh), next(fresh)
         new.append(Instr("IDX", [w0, m0]))
@@ -343,30 +514,306 @@ def filter_before_sort(prog: list[Instr], schema: dict) -> list[Instr]:
             new.append(Instr("GATHER", [g, reg, w0]))
             keys.append(f"{g} {rest}")
         new.append(Instr("SORT", [p0] + keys, "filtered before sorting"))
-
-        replace = {id(c) for c in consumers}
-        out = []
-        for k, old in enumerate(prog):
-            if k == at:
-                out.extend(new)  # leaves and sort keys are all defined before the IDX
-            if id(old) in replace:
-                out.append(Instr("GATHER", [old.args[0], w0, p0], old.comment))
-            else:
-                out.append(old)
-        return out
+        replace = {id(c): Instr("GATHER", [c.args[0], w0, p0], c.comment) for c in consumers}
+        return _apply(prog, at, new, replace, {})
     return prog
 
 
-# Order matters: remove dead code first, so the filter passes only see (and count)
-# instructions that reach OUT; then rename, merge GATHER chains, move filters before
-# SORT; then remove dead code again to drop the copies the rewrites left unused.
-PIPELINE = [dead_code_elim, ssa_rename, compose_gathers, filter_before_sort, dead_code_elim]
+def _column_stats(reg: str, defs: dict, schema: dict) -> dict | None:
+    """Stats of the stored column reg is a copy of (following GATHERs back to a LOAD)."""
+    seen = 0
+    while reg in defs and seen < 100:
+        d, seen = defs[reg], seen + 1
+        if d.op == "GATHER" and len(d.args) == 3:
+            reg = d.args[1]
+        elif d.op == "LOAD" and len(d.args) == 2 and "." in d.args[1]:
+            tab, col = (x.lower() for x in d.args[1].split(".", 1))
+            for t, v in schema.items():
+                if t.lower() == tab:
+                    st = v.get("stats", {})
+                    for c, cs in st.get("columns", {}).items():
+                        if c.lower() == col:
+                            return dict(cs, rows=st.get("rows", 0))
+            return None
+        else:
+            return None
+    return None
+
+
+def _as_number(v) -> float | None:
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    if isinstance(v, str):
+        s = v.strip("#")
+        try:
+            return float(s)
+        except ValueError:
+            try:
+                y, m, d = map(int, s.split("-"))
+                return float(y * 372 + m * 31 + d)  # order-preserving for dates
+            except ValueError:
+                return None
+    return None
+
+
+def _selectivity(m: str, defs: dict, schema: dict) -> float:
+    """Estimated fraction of rows for which condition m is TRUE, from the schema stats.
+
+    Handles 'column OP literal' comparisons, AND, OR, NOT; anything else counts as 0.5.
+    Only used to decide whether moving a filter is worth it, never for correctness.
+    """
+    d = defs.get(m)
+    if d is None:
+        return 0.5
+    a = d.args[1:]
+    if d.op == "AND" and len(a) == 2:
+        return _selectivity(a[0], defs, schema) * _selectivity(a[1], defs, schema)
+    if d.op == "OR" and len(a) == 2:
+        x, y = _selectivity(a[0], defs, schema), _selectivity(a[1], defs, schema)
+        return x + y - x * y
+    if d.op == "NOT" and len(a) == 1:
+        return 1 - _selectivity(a[0], defs, schema)
+    if d.op in COMPARISONS and len(a) == 2:
+        reg, lit, op = a[0], a[1], d.op
+        if not _is_reg(reg) and _is_reg(lit):
+            reg, lit = lit, reg
+            op = {"LT": "GT", "LE": "GE", "GT": "LT", "GE": "LE"}.get(op, op)
+        if not _is_reg(reg) or _is_reg(lit):
+            return 0.5
+        st = _column_stats(reg, defs, schema)
+        if not st or not st.get("rows"):
+            return 0.5
+        present = 1 - st.get("nulls", 0) / st["rows"]
+        if op == "EQ":
+            return present / max(st.get("distinct", 1), 1)
+        if op == "NE":
+            return present * (1 - 1 / max(st.get("distinct", 1), 1))
+        lo, hi, v = _as_number(st.get("min")), _as_number(st.get("max")), _as_number(lit)
+        if lo is None or hi is None or v is None:
+            return 0.5
+        below = 1.0 if hi <= lo else min(max((v - lo) / (hi - lo), 0.0), 1.0)
+        if op in ("LT", "LE"):
+            return present * below
+        if op in ("GT", "GE"):
+            return present * (1 - below)
+    return 0.5
+
+
+def filter_before_join(prog: list[Instr], schema: dict) -> list[Instr]:
+    """Filter one side of a join before joining, so the join and everything after it
+    work on fewer rows.
+
+    Matches (after compose_gathers), for the left side (the right side is symmetric):
+        li, ri = HJOIN lk, rk             pairs of matching rows
+        m  = <row-by-row ops on copies of left columns through li>
+        w  = IDX m
+        GATHER a, li, w  /  GATHER b, ri, w   positions of the passing pairs
+    and rewrites to
+        m0 = <same ops on the left rows>  w0 = IDX m0  lk' = GATHER lk, w0
+        li', ri' = HJOIN lk', rk          (same flags)
+        a = GATHER w0, li'   and b is ri'
+
+    Same result: joins list pairs ordered by left row, then right row. Dropping
+    left rows that fail the condition keeps the remaining pairs in the same order,
+    and the condition only depends on the left row, so the same pairs survive.
+
+    Errors are the catch: the original computes the condition only on left rows that
+    have a match; the rewrite computes it on all left rows. So every instruction in
+    the condition must be proven unable to error (_safe_types), e.g. comparisons of
+    compatible types, AND/OR/NOT, date parts, trimming. Arithmetic is never moved.
+    Conditions using both sides of the join aren't moved either.
+
+    Cost: the condition now runs on every row of that side instead of on the joined
+    pairs, so it's only moved when the stats say it removes rows (estimated to keep
+    at most 70%). A filter that keeps everything would just add work.
+    """
+    defs = {d: ins for ins in prog for d in ins.defs}
+    rows, into = _row_info(prog)
+    safe = _safe_types(prog, schema)
+    joins = [j for j in prog if j.op in ("HJOIN", "NLJOIN") and len(j.args) >= 4
+             and j.args[0] != j.args[1]]
+    for at, ins in enumerate(prog):
+        if ins.op != "IDX" or len(ins.args) != 2 or safe.get(ins.args[1]) != "BOOL":
+            continue
+        if _selectivity(ins.args[1], defs, schema) > 0.7:
+            continue
+        w, m = ins.args
+        for j in joins:
+            li, ri, lk, rk = j.args[:4]
+            flags = j.args[4:]
+            for side_pos, other_pos, key in ((li, ri, lk), (ri, li, rk)):
+                users = [c for c in prog if c.op == "GATHER" and len(c.args) == 3
+                         and c.args[2] == w and c.args[1] in (li, ri)]
+                if not any(c.args[1] == side_pos for c in users):
+                    continue
+                fresh = _fresh_names(prog)
+                new: list[Instr] = []
+                m0 = _condition_on_base(m, side_pos, rows.get(key), defs, rows, into,
+                                        fresh, new, safe)
+                if m0 is None or m0 == m:
+                    continue
+                w0, k0, s0, o0 = next(fresh), next(fresh), next(fresh), next(fresh)
+                new.append(Instr("IDX", [w0, m0]))
+                new.append(Instr("GATHER", [k0, key, w0]))
+                keys = [k0, rk] if side_pos == li else [lk, k0]
+                outs = [s0, o0] if side_pos == li else [o0, s0]
+                new.append(Instr(j.op, outs + keys + flags, "filtered before joining"))
+                replace: dict[int, Instr | None] = {}
+                rename: dict[str, str] = {}
+                for c in users:
+                    if c.args[1] == side_pos:
+                        replace[id(c)] = Instr("GATHER", [c.args[0], w0, s0], c.comment)
+                    else:
+                        replace[id(c)] = None
+                        rename[c.args[0]] = o0
+                return _apply(prog, at, new, replace, rename)
+    return prog
+
+
+ROW_COST = {"DIV": 6, "IDIV": 6, "MOD": 6, "TRUNC": 2, "YEAR": 2, "MONTH": 2, "DAY": 2,
+            "DOW": 2, "DATEADD": 2, "DATEDIFF": 2}
+TEXT_OPS = {"UPPER", "RTRIM", "TRIM", "LEFT", "SUBSTR", "LEN", "CAT", "NVL", "NULLIF",
+            "NULLIFE", "IF"}
+
+
+def _estimate_rows(prog: list[Instr], schema: dict) -> dict[str, float]:
+    """Rough row counts per register from the schema stats. Only used to decide whether
+    a rewrite is cheaper; never for correctness."""
+    table_rows = {t.lower(): v.get("stats", {}).get("rows", 1000) for t, v in schema.items()}
+    est: dict[str, float] = {}
+
+    def e(x: str) -> float:
+        return est.get(x.split()[0], 1000.0)
+
+    for ins in prog:
+        op, a = ins.op, ins.args
+        if op == "LOAD" and len(a) == 2 and "." in a[1]:
+            r = float(table_rows.get(a[1].split(".")[0].lower(), 1000))
+        elif op == "GATHER" and len(a) == 3:
+            r = e(a[2])
+        elif op == "IDX":
+            r = e(a[1]) * 0.3
+        elif op == "SLICE" and len(a) == 3 and a[2].isdigit():
+            r = min(float(a[2]), e(a[1]))
+        elif op == "TOPK" and len(a) >= 3 and a[1].isdigit():
+            r = min(float(a[1]), e(a[2]))
+        elif op in ("HJOIN", "NLJOIN") and len(a) >= 4:
+            r = e(a[2])  # assumes about one match per left row (lookup joins)
+        elif op in ("SORT", "IOTA", "GROUP", "GALL", "GID") and len(a) >= 2:
+            r = e(a[1])
+        elif op == "FILL" and len(a) == 3:
+            r = e(a[2])
+        elif op in ELEMENTWISE:
+            regs = [x for x in a[1:] if _is_reg(x)]
+            r = e(regs[0]) if regs else 1000.0
+        elif op.startswith("G") and len(a) >= 2:  # aggregates: one value per group
+            r = e(a[1]) * 0.3
+        else:
+            r = 1000.0
+        for d in ins.defs:
+            est[d] = r
+    return est
+
+
+def compute_after_filter(prog: list[Instr], schema: dict) -> list[Instr]:
+    """Do row-by-row work (text, dates, arithmetic) on the rows that survive, not all rows.
+
+        y = OP a, b, ...                 a_i = GATHER a, i
+        d = GATHER y, i         ->       b_i = GATHER b, i
+                                         d   = OP a_i, b_i, ...
+
+    Same values: a row-by-row result at row i[t] only depends on the inputs at row
+    i[t]. No new errors: OP now runs on a subset of the rows it ran on before (a
+    failure on a dropped row was already a failing program, where anything goes),
+    and the inputs have as many rows as y, so i is in range for them.
+
+    Only done when every use of y is the source of a GATHER (so y becomes dead), and
+    when the row estimates say it's cheaper: the rewrite copies each input once but
+    runs OP on |i| rows instead of |y|. Repeating the pass walks a chain of row-by-row
+    ops (e.g. NVL -> CAT -> CAT -> LEFT) down to after the last filter, one op per round.
+    """
+    est = _estimate_rows(prog, schema)
+    uses: dict[str, list[tuple[Instr, int]]] = {}
+    for ins in prog:
+        for pos, a in enumerate(ins.args[N_DEFS.get(ins.op, 1):], N_DEFS.get(ins.op, 1)):
+            if _is_reg(a):
+                uses.setdefault(a.split()[0], []).append((ins, pos))
+    sink: dict[str, Instr] = {}
+    for ins in prog:
+        if ins.op not in ELEMENTWISE or len(ins.defs) != 1:
+            continue
+        y = ins.defs[0]
+        ulist = uses.get(y, [])
+        if not ulist or any(u.op != "GATHER" or pos != 1 or len(u.args) != 3 for u, pos in ulist):
+            continue
+        n_inputs = sum(1 for a in ins.args[1:] if _is_reg(a))
+        per_row = ROW_COST.get(ins.op, 1) + (8 if ins.op in TEXT_OPS else 0)
+        picked = sum(est.get(u.args[2], 1000.0) for u, _ in ulist)
+        before = per_row * est.get(y, 1000.0) + picked
+        after = (n_inputs + per_row) * picked
+        if after < before:
+            sink[y] = ins
+    if not sink:
+        return prog
+
+    fresh = _fresh_names(prog)
+    copies: dict[tuple[str, str], str] = {}
+    out = []
+    for ins in prog:
+        if ins.op == "GATHER" and len(ins.args) == 3 and ins.args[1] in sink:
+            d, y, i = ins.args
+            op_ins = sink[y]
+            args = []
+            for a in op_ins.args[1:]:
+                if _is_reg(a):
+                    if (a, i) not in copies:
+                        copies[(a, i)] = next(fresh)
+                        out.append(Instr("GATHER", [copies[(a, i)], a, i]))
+                    args.append(copies[(a, i)])
+                else:
+                    args.append(a)
+            out.append(Instr(op_ins.op, [d] + args, op_ins.comment or ins.comment))
+            continue
+        out.append(ins)
+    return out
+
+
+def common_subexpr(prog: list[Instr], schema: dict) -> list[Instr]:
+    """Compute identical instructions once (same opcode and same operands).
+
+    Needs ssa_rename first: when every register is written once, two instructions
+    with the same operands give the same values. Catches e.g. a column LOADed twice,
+    or the same RTRIM/UPPER pair written out twice.
+    """
+    seen: dict[tuple, list[str]] = {}
+    rename: dict[str, str] = {}
+    out = []
+    for ins in prog:
+        nd = N_DEFS.get(ins.op, 1)
+        args = ins.args[:nd] + [_rename_use(a, rename) for a in ins.args[nd:]]
+        if ins.op != "OUT":
+            key = (ins.op, tuple(args[nd:]), nd == 2 and args[0] == args[1])
+            if key in seen:
+                for d, first in zip(args[:nd], seen[key]):
+                    rename[d] = first
+                continue
+            seen[key] = args[:nd]
+        out.append(Instr(ins.op, args, ins.comment))
+    return out
+
+
+# Order matters: remove dead code first, so the passes only see (and count)
+# instructions that reach OUT; then rename, share duplicates, merge GATHER chains,
+# move filters before SORTs and joins, move row-by-row work after the filters; then
+# remove dead code again to drop what the rewrites left unused.
+PIPELINE = [dead_code_elim, ssa_rename, common_subexpr, compose_gathers,
+            filter_before_sort, filter_before_join, compute_after_filter, dead_code_elim]
 
 
 def optimize(text: str, schema: dict, budget: float = 0.8) -> str:
     """Run PIPELINE to a fixed point within the time budget (hard limit is 1s)."""
     prog, t0 = parse(text), time.monotonic()
-    for _ in range(10):
+    for _ in range(40):  # chains of rewrites (e.g. moving a text chain) take several rounds
         before = to_text(prog)
         for p in PIPELINE:
             if time.monotonic() - t0 > budget:
