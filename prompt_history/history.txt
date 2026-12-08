@@ -1,3 +1,13 @@
 1. Help me understand and breakdown the problem in steps. The purpose is to enhance my understanding of the issue and make sure I do not miss important bits.
 2. Suggest me a minimal structure of a project that would break down the steps and what python files I would need to make to solve it. What should each contain ?
-3. 
+3. <resolving git issues>
+4. The target where I will write code is here: /Users/kilczuk/Downloads/take-home-assessment/assignment Explain what are: data.json, schema.json, q0001.json and q0001.mini, one sentence each.
+5. show me how to run q0001.mini to compare with q0001.json and later how can I run my own command ? 
+6. Consider I am a python expert, how to best setup my workflow, files, repo, tests, runs for this ? it is a minimal assignment, not over-the-top structure required, just runable example and places where my own code can go.
+7. Okay, implement these changes. 
+
+- Modify/create the files
+- Review the code to see if it does make sense for the task, don't just assume the previous output is correct.
+- Having shell wrappers is fine. 
+- Output here a short text describing what is what and how to run.
+8) 
