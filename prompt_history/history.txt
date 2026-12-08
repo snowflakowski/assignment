@@ -1,0 +1,3 @@
+1. Help me understand and breakdown the problem in steps. The purpose is to enhance my understanding of the issue and make sure I do not miss important bits.
+2. Suggest me a minimal structure of a project that would break down the steps and what python files I would need to make to solve it. What should each contain ?
+3. 
