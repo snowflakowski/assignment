@@ -14,7 +14,8 @@ The file has four sections:
 2. Passes: the optimizer. A pass is a pure function (prog, schema) -> prog;
    PIPELINE lists them in order. optimize() runs the pipeline repeatedly until
    nothing changes, stopping early at a 0.8s budget (the hard limit is 1s).
-   Only dead_code_elim for now; new rewrites go here.
+   Current chain: dead_code_elim -> ssa_rename -> compose_gathers ->
+   filter_before_sort -> dead_code_elim. New rewrites go here.
 
 3. VM + compare: running programs and judging results.
    run(program, data)     runs bin/minivm (or $MINIVM); result dict, or None on error
@@ -144,7 +145,222 @@ def dead_code_elim(prog: list[Instr], schema: dict) -> list[Instr]:
     return kept[::-1]
 
 
-PIPELINE = [dead_code_elim]
+ELEMENTWISE = {
+    "ADD", "SUB", "MUL", "DIV", "IDIV", "MOD", "NEG", "WRAP", "TRUNC",
+    "EQ", "NE", "LT", "LE", "GT", "GE", "IS", "AND", "OR", "NOT",
+    "ISNULL", "NVL", "IF", "NULLIF", "NULLIFE",
+    "UPPER", "RTRIM", "TRIM", "LEFT", "SUBSTR", "LEN", "CAT",
+    "YEAR", "MONTH", "DAY", "DOW", "DATEADD", "DATEDIFF",
+}
+
+
+def _is_reg(arg: str) -> bool:
+    head = arg.split()[0]
+    return bool(IDENT.match(head)) and head.upper() not in KEYWORDS
+
+
+def _rename_use(arg: str, mapping: dict[str, str]) -> str:
+    """Rename the register in a use operand (plain register or sort key 'reg ASC NL')."""
+    head = arg.split()[0]
+    if _is_reg(arg) and head in mapping:
+        return mapping[head] + arg[len(head):]
+    return arg
+
+
+def _fresh_names(prog: list[Instr]):
+    """Generator of register names that don't occur anywhere in prog."""
+    taken = {r for ins in prog for r in ins.defs + ins.uses}
+    n = 0
+    while True:
+        n += 1
+        name = f"_t{n}"
+        if name not in taken:
+            taken.add(name)
+            yield name
+
+
+def ssa_rename(prog: list[Instr], schema: dict) -> list[Instr]:
+    """Give every write its own register name, so each register is assigned once.
+
+    Programs reuse registers (e.g. 'GATHER x, x, i'). With unique names, other passes
+    can move and share instructions without picking up the wrong version of a
+    register. Changes no results: only names change, and OUT prints values, not names.
+    """
+    fresh = _fresh_names(prog)
+    current: dict[str, str] = {}  # original name -> name of its latest version
+    written: set[str] = set()
+    out = []
+    for ins in prog:
+        nd = N_DEFS.get(ins.op, 1)
+        args = ins.args[:nd] + [_rename_use(a, current) for a in ins.args[nd:]]
+        renamed: dict[str, str] = {}  # keeps 'HJOIN li, li, ...' (same register twice) intact
+        for k in range(nd):
+            r = args[k]
+            if r not in renamed:
+                renamed[r] = next(fresh) if r in written else r
+            args[k] = renamed[r]
+        for r, new in renamed.items():
+            written.add(r)
+            current[r] = new
+        out.append(Instr(ins.op, args, ins.comment))
+    return out
+
+
+def compose_gathers(prog: list[Instr], schema: dict) -> list[Instr]:
+    """Turn GATHER-of-GATHER into one GATHER through combined positions.
+
+        s = GATHER x, j          d[t] = s[i[t]] = x[j[i[t]]]
+        d = GATHER s, i    ->    k = GATHER j, i ;  d = GATHER x, k
+
+    k is built once per (j, i) and shared by every column copied that way, so copying
+    each column through a chain of filters, sorts and joins happens once instead of
+    once per step. The intermediate copies become dead and dead_code_elim drops them.
+
+    Same values, so same results. Errors: an out-of-range i fails in k exactly as it
+    did in d; an out-of-range j can only fail in fewer places, which is allowed because
+    the original program would have failed. Needs ssa_rename first (x and j unchanged).
+
+    Only done when every use of s is as the source of a GATHER: then s and the copy
+    chain behind it become dead. If s is still needed (a join key, a filter input),
+    composing would only add the GATHER for k.
+
+    Cost: k costs |i| once; each composed column saves copying |j| values. That wins
+    when i doesn't grow the rows (after IDX, SLICE, TOPK: |i| <= |j|), or when at
+    least two columns share k. A lone column through a join, where i can be much
+    longer than j, is left alone.
+    """
+    defs = {d: ins.op for ins in prog for d in ins.defs}
+    other_use = {u for ins in prog for pos, u in enumerate(ins.args)
+                 if _is_reg(u) and pos >= N_DEFS.get(ins.op, 1)
+                 and not (ins.op == "GATHER" and pos == 1)}
+    other_use = {a.split()[0] for a in other_use}
+
+    def rewrite(shared: dict[tuple[str, str], int]) -> tuple[list[Instr], dict]:
+        fresh = _fresh_names(prog)
+        src: dict[str, tuple[str, str]] = {}  # d -> (x, k): d == GATHER x, k, x not a GATHER
+        combined: dict[tuple[str, str], str] = {}
+        counts: dict[tuple[str, str], int] = {}
+        out = []
+        for ins in prog:
+            if ins.op == "GATHER" and len(ins.args) == 3:
+                d, s, i = ins.args
+                if s in src and s not in other_use:
+                    x, j = src[s]
+                    counts[(j, i)] = counts.get((j, i), 0) + 1
+                    if defs.get(i) in ("IDX", "SLICE", "TOPK") or shared.get((j, i), 0) >= 2:
+                        if (j, i) not in combined:
+                            k = next(fresh)
+                            combined[(j, i)] = k
+                            out.append(Instr("GATHER", [k, j, i]))
+                        out.append(Instr("GATHER", [d, x, combined[(j, i)]], ins.comment))
+                        src[d] = (x, combined[(j, i)])
+                        continue
+                src[d] = (s, i)
+            out.append(ins)
+        return out, counts
+
+    # Sharing depends on which chains get composed, so count, then apply with the
+    # counts twice. Any choice here is correct; this only decides what is cheaper.
+    _, counts = rewrite({})
+    _, counts = rewrite(counts)
+    return rewrite(counts)[0]
+
+
+def filter_before_sort(prog: list[Instr], schema: dict) -> list[Instr]:
+    """Filter rows before a SORT instead of after it, so the SORT works on fewer rows.
+
+    Matches (after compose_gathers):
+        p  = SORT keys...                 positions of all rows in sorted order
+        c' = GATHER c, p                  sorted copies of the filter's input columns
+        m  = <row-by-row ops on the c'>   the filter condition
+        w  = IDX m                        positions (in sorted order) that pass
+        k  = GATHER p, w                  original positions of the passing rows, sorted
+    and rewrites k as
+        m0 = <same ops on the c>          the condition on unsorted rows
+        w0 = IDX m0                       passing rows, in their original order
+        key' = GATHER key, w0  (per key)
+        p0 = SORT key'...                 sort only the passing rows
+        k  = GATHER w0, p0
+
+    Same result: SORT is stable, so sorting the passing rows gives them in the same
+    order as sorting everything and then filtering. Same errors: SORT returns a
+    permutation, so the condition is computed on exactly the same rows, just in
+    another order. Only SORT qualifies; TOPK drops rows, so its filter can't move.
+    Rewrites one filter per call; optimize() repeats passes until nothing changes.
+    """
+    defs = {d: ins for ins in prog for d in ins.defs}
+    for at, ins in enumerate(prog):
+        if ins.op != "IDX" or not ins.uses:
+            continue
+        w, m = ins.args[0], ins.args[1]
+        consumers = [c for c in prog if c.op == "GATHER" and len(c.args) == 3 and c.args[2] == w
+                     and c.args[1] in defs and defs[c.args[1]].op == "SORT"]
+        if not consumers:
+            continue
+        p = consumers[0].args[1]
+        consumers = [c for c in consumers if c.args[1] == p]
+        sort_ins = defs[p]
+
+        fresh = _fresh_names(prog)
+        new: list[Instr] = []
+        memo: dict[str, str] = {}
+
+        def unsorted(reg: str) -> str | None:
+            """Name of reg computed on unsorted rows, adding instructions to `new`."""
+            if reg in memo:
+                return memo[reg]
+            d = defs.get(reg)
+            if d is None:
+                return None
+            if d.op == "GATHER" and len(d.args) == 3 and d.args[2] == p:
+                memo[reg] = d.args[1]
+                return d.args[1]
+            if d.op not in ELEMENTWISE:
+                return None
+            args = []
+            for a in d.args[1:]:
+                if _is_reg(a):
+                    r = unsorted(a)
+                    if r is None:
+                        return None
+                    args.append(r)
+                else:
+                    args.append(a)
+            name = next(fresh)
+            new.append(Instr(d.op, [name] + args))
+            memo[reg] = name
+            return name
+
+        m0 = unsorted(m)
+        if m0 is None or m0 == m:  # condition doesn't depend on the sorted rows
+            continue
+        w0, p0 = next(fresh), next(fresh)
+        new.append(Instr("IDX", [w0, m0]))
+        keys = []
+        for key in sort_ins.args[1:]:
+            reg, rest = key.split(None, 1)
+            g = next(fresh)
+            new.append(Instr("GATHER", [g, reg, w0]))
+            keys.append(f"{g} {rest}")
+        new.append(Instr("SORT", [p0] + keys, "filtered before sorting"))
+
+        replace = {id(c) for c in consumers}
+        out = []
+        for k, old in enumerate(prog):
+            if k == at:
+                out.extend(new)  # leaves and sort keys are all defined before the IDX
+            if id(old) in replace:
+                out.append(Instr("GATHER", [old.args[0], w0, p0], old.comment))
+            else:
+                out.append(old)
+        return out
+    return prog
+
+
+# Order matters: remove dead code first, so the filter passes only see (and count)
+# instructions that reach OUT; then rename, merge GATHER chains, move filters before
+# SORT; then remove dead code again to drop the copies the rewrites left unused.
+PIPELINE = [dead_code_elim, ssa_rename, compose_gathers, filter_before_sort, dead_code_elim]
 
 
 def optimize(text: str, schema: dict, budget: float = 0.8) -> str:

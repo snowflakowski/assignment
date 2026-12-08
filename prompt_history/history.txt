@@ -19,4 +19,10 @@ Write a comment block in this file explaining what it does.
 2. For core.py write a comment block in the file explaining what it does. Explain what the data class does, the attributes and functions. 
 
 9) Generate a new repo README file that would be shown in git. Describe the structure briefly and simply, give instructions on how to run this and what the dependencies are (for example having access to the 'bins' folder which is not pushed) and do mention that the current result is 13.2% optimized.
-10) 
+-- Diagnostics/profiling
+10) Is there a way by which a human-readable format can be presented to look at results and asses new ideas for further optimization and catching flaws in the existing process? I do know some things from the domain of computer science, but I wish to play dumb and see if it is possible to build a small utility that prints some patterns that could be even presented to a non-technical audience, but aboslutely and primarily used by me to inspect and ideate around next step.
+
+
+-- First result reported, documented anything below serves to improve the first naive solution
+11) Implement a new function now that is added as another step in our optimizer: Filters should go first if they do not affect the execution  to reduce the data we operate on, if possible combine filters together to reduce amounts of GATHER. It is not supposed to work in isolation, but first the dead code is to be removed, then the aforementioned filter logic applied in a chain. 
+12) 
